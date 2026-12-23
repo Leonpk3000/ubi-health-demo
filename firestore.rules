@@ -1,0 +1,421 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function researcher() {
+      return signedIn() &&
+        (request.auth.token.researcher == true ||
+         request.auth.token.admin == true);
+    }
+
+    function studyMember(studyId) {
+      return researcher() &&
+        exists(/databases/$(database)/documents/studies/$(studyId)/members/$(request.auth.uid));
+    }
+
+    function studyRole(studyId) {
+      return get(/databases/$(database)/documents/studies/$(studyId)/members/$(request.auth.uid)).data.role;
+    }
+
+    function canEditStudy(studyId) {
+      return studyMember(studyId) &&
+        studyRole(studyId) in ['owner', 'publisher', 'editor'];
+    }
+
+    function canPublishStudy(studyId) {
+      return studyMember(studyId) &&
+        studyRole(studyId) in ['owner', 'publisher'];
+    }
+
+    function validStudy(data) {
+      return data.keys().hasOnly([
+          'name',
+          'description',
+          'owner_uid',
+          'member_uids',
+          'member_roles',
+          'publish_policy',
+          'created_at',
+          'updated_at'
+        ]) &&
+        data.name is string &&
+        data.name.size() > 0 &&
+        data.name.size() <= 120 &&
+        data.description is string &&
+        data.description.size() <= 2000 &&
+        data.owner_uid is string &&
+        data.member_uids is list &&
+        data.member_roles is map &&
+        data.publish_policy in ['review_required', 'direct_publish'] &&
+        data.updated_at == request.time;
+    }
+
+    function validQuestionTemplate(template) {
+      return template is map &&
+        template.phrase is string &&
+        template.phrase.size() > 0 && template.phrase.size() <= 200 &&
+        ((template.kind == 'sensor_event' &&
+          template.keys().hasOnly(['kind', 'phrase', 'sensor_topic', 'sensor_event']) &&
+          template.sensor_topic is string &&
+          template.sensor_topic.size() > 0 && template.sensor_topic.size() <= 200 &&
+          template.sensor_event is string &&
+          template.sensor_event.size() > 0 && template.sensor_event.size() <= 200) ||
+         (template.kind == 'model_confidence' &&
+          template.keys().hasOnly(['kind', 'phrase', 'model_version', 'prediction_code', 'confidence_below_percent']) &&
+          template.model_version is string &&
+          template.model_version.size() > 0 && template.model_version.size() <= 200 &&
+          template.prediction_code is string &&
+          template.prediction_code.size() > 0 && template.prediction_code.size() <= 200 &&
+          template.confidence_below_percent is int &&
+          template.confidence_below_percent >= 1 && template.confidence_below_percent <= 100) ||
+         (template.kind == 'fixed_time' &&
+          template.keys().hasOnly(['kind', 'phrase', 'time_of_day']) &&
+          template.time_of_day is string &&
+          template.time_of_day.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')));
+    }
+
+    function validQuestion(data) {
+      return data.keys().hasOnly([
+          'variable_name',
+          'activity_code',
+          'topic',
+          'template',
+          'prompt',
+          'response_type',
+          'active',
+          'created_at',
+          'updated_at',
+          'updated_by'
+        ]) &&
+        data.variable_name is string &&
+        data.variable_name.matches('^[a-z][a-z0-9_]{1,63}$') &&
+        data.activity_code is string &&
+        data.activity_code.matches('^[a-z][a-z0-9_]{1,63}$') &&
+        data.prompt is string &&
+        data.prompt.size() > 0 &&
+        data.prompt.size() <= 1000 &&
+        (!('topic' in data) ||
+         (data.topic is string && data.topic.size() > 0 && data.topic.size() <= 120)) &&
+        (!('template' in data) || validQuestionTemplate(data.template)) &&
+        (data.response_type in ['time', 'multiple_times', 'yes_no_time'] ||
+         (data.response_type == 'short_text' && data.template.kind == 'fixed_time')) &&
+        data.active is bool &&
+        data.updated_by == request.auth.uid &&
+        data.updated_at == request.time;
+    }
+
+    function validProtocol(data) {
+      return data.keys().hasOnly([
+          'required_times',
+          'response_window_minutes',
+          'protocol_version',
+          'enabled',
+          'updated_at',
+          'effective_from'
+        ]) &&
+        data.required_times is list &&
+        data.required_times.size() == 3 &&
+        data.required_times[0] is string &&
+        data.required_times[1] is string &&
+        data.required_times[2] is string &&
+        data.required_times[0].matches('^([01][0-9]|2[0-3]):[0-5][0-9]$') &&
+        data.required_times[1].matches('^([01][0-9]|2[0-3]):[0-5][0-9]$') &&
+        data.required_times[2].matches('^([01][0-9]|2[0-3]):[0-5][0-9]$') &&
+        data.required_times[0] != data.required_times[1] &&
+        data.required_times[0] != data.required_times[2] &&
+        data.required_times[1] != data.required_times[2] &&
+        data.response_window_minutes is int &&
+        data.response_window_minutes >= 1 &&
+        data.response_window_minutes <= 1440 &&
+        data.protocol_version is string &&
+        data.protocol_version.size() > 0 &&
+        data.protocol_version.size() <= 80 &&
+        data.enabled is bool &&
+        data.updated_at == request.time &&
+        (data.effective_from == null || data.effective_from is timestamp);
+    }
+
+    function validSensorResponse(data) {
+      return data.keys().hasOnly([
+          'answer',
+          'reported_activity_at',
+          'answered_at',
+          'client_answered_at',
+          'response_seconds',
+          'utc_offset_minutes'
+        ]) &&
+        data.answer in ['confirmed', 'rejected', 'unsure'] &&
+        (data.reported_activity_at == null ||
+         data.reported_activity_at is timestamp) &&
+        (data.answer != 'confirmed' ||
+         data.reported_activity_at is timestamp) &&
+        (data.answer == 'confirmed' ||
+         data.reported_activity_at == null) &&
+        data.answered_at == request.time &&
+        data.client_answered_at is timestamp &&
+        data.response_seconds is int &&
+        data.response_seconds >= 0 &&
+        data.utc_offset_minutes is int &&
+        data.utc_offset_minutes >= -840 &&
+        data.utc_offset_minutes <= 840;
+    }
+
+    function validDeviceRegistration(data) {
+      return data.keys().hasOnly([
+          'fcm_token',
+          'platform',
+          'enabled',
+          'updated_at'
+        ]) &&
+        data.fcm_token is string &&
+        data.fcm_token.size() >= 20 &&
+        data.fcm_token.size() <= 4096 &&
+        data.platform in ['android', 'ios', 'macos'] &&
+        data.enabled is bool &&
+        data.updated_at == request.time;
+    }
+
+    function validDirectedSurveyAssignment(data, participantUid) {
+      return data.keys().hasOnly([
+          'study_id',
+          'study_name',
+          'survey_id',
+          'survey_version_id',
+          'survey_name',
+          'question_snapshots',
+          'assigned_at',
+          'assigned_by',
+          'due_at',
+          'status'
+        ]) &&
+        data.study_id is string &&
+        data.study_name is string &&
+        data.survey_id == 'end_of_day' &&
+        data.survey_version_id is string &&
+        data.survey_name is string &&
+        data.question_snapshots is list &&
+        data.question_snapshots.size() > 0 &&
+        data.question_snapshots.size() <= 100 &&
+        data.assigned_at == request.time &&
+        data.assigned_by == request.auth.uid &&
+        data.due_at is timestamp &&
+        data.status == 'pending' &&
+        canEditStudy(data.study_id) &&
+        exists(/databases/$(database)/documents/studies/$(data.study_id)/participants/$(participantUid));
+    }
+
+    function validDirectedSurveyResponse(data) {
+      return data.keys().hasOnly([
+          'answers',
+          'started_at',
+          'submitted_at',
+          'client_submitted_at',
+          'utc_offset_minutes'
+        ]) &&
+        data.answers is list &&
+        data.answers.size() > 0 &&
+        data.answers.size() <= 100 &&
+        data.started_at is timestamp &&
+        data.submitted_at == request.time &&
+        data.client_submitted_at is timestamp &&
+        data.utc_offset_minutes is int &&
+        data.utc_offset_minutes >= -840 &&
+        data.utc_offset_minutes <= 840;
+    }
+
+    match /study_protocol/{documentId} {
+      allow read: if signedIn();
+      allow create, update: if documentId == 'current' &&
+        researcher() &&
+        validProtocol(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /sensor_prompt_inbox/{participantUid}/prompts/{promptId} {
+      allow read: if researcher() ||
+        (signedIn() && request.auth.uid == participantUid);
+
+      // Sensor/AI services should normally use the Admin SDK, which bypasses
+      // client rules. Researcher clients may create or retire test prompts.
+      allow create, delete: if researcher();
+
+      allow update: if researcher() ||
+        (signedIn() &&
+         request.auth.uid == participantUid &&
+         resource.data.status == 'pending' &&
+         request.resource.data.status == 'answered' &&
+         request.resource.data.diff(resource.data).affectedKeys()
+           .hasOnly(['status', 'response']) &&
+         validSensorResponse(request.resource.data.response));
+    }
+
+    // Complete model-decision audit, including events that were not selected
+    // for a participant question. A trusted backend normally writes these
+    // documents with the Admin SDK. Participants must not read raw inferences.
+    match /sensor_model_audit/{participantUid}/events/{sensorEventId} {
+      allow read, create, update, delete: if researcher();
+    }
+
+    match /participant_devices/{participantUid}/registrations/{registrationId} {
+      allow read: if researcher() ||
+        (signedIn() && request.auth.uid == participantUid);
+      allow create, update: if signedIn() &&
+        request.auth.uid == participantUid &&
+        registrationId == 'current' &&
+        validDeviceRegistration(request.resource.data);
+      allow delete: if signedIn() &&
+        request.auth.uid == participantUid &&
+        registrationId == 'current';
+    }
+
+    // Multi-study researcher workspaces. Each study owns its question bank,
+    // survey drafts, immutable published versions, team, and audit trail.
+    match /studies/{studyId} {
+      allow read: if researcher() &&
+        request.auth.uid in resource.data.member_uids;
+
+      allow create: if researcher() &&
+        validStudy(request.resource.data) &&
+        request.resource.data.owner_uid == request.auth.uid &&
+        request.resource.data.member_uids == [request.auth.uid] &&
+        request.resource.data.member_roles[request.auth.uid] == 'owner' &&
+        request.resource.data.created_at == request.time;
+
+      allow update: if studyMember(studyId) &&
+        studyRole(studyId) == 'owner' &&
+        validStudy(request.resource.data) &&
+        request.resource.data.owner_uid == resource.data.owner_uid &&
+        request.resource.data.created_at == resource.data.created_at;
+      allow delete: if false;
+
+      match /members/{memberUid} {
+        allow read: if studyMember(studyId);
+        allow create: if researcher() &&
+          request.resource.data.keys().hasOnly([
+            'email', 'role', 'active', 'added_by', 'created_at'
+          ]) &&
+          request.resource.data.email is string &&
+          request.resource.data.role in ['owner', 'publisher', 'editor', 'analyst'] &&
+          request.resource.data.active is bool &&
+          request.resource.data.added_by == request.auth.uid &&
+          request.resource.data.created_at == request.time &&
+          getAfter(/databases/$(database)/documents/studies/$(studyId)).data.owner_uid == request.auth.uid &&
+          (exists(/databases/$(database)/documents/studies/$(studyId)) ||
+           memberUid == request.auth.uid);
+        allow update: if studyRole(studyId) == 'owner';
+        allow delete: if studyRole(studyId) == 'owner' &&
+          memberUid != request.auth.uid;
+      }
+
+      match /question_bank/{questionId} {
+        allow read: if studyMember(studyId);
+        allow create: if canEditStudy(studyId) &&
+          validQuestion(request.resource.data) &&
+          questionId == request.resource.data.variable_name &&
+          request.resource.data.created_at == request.time;
+        allow update: if canEditStudy(studyId) &&
+          validQuestion(request.resource.data) &&
+          questionId == request.resource.data.variable_name &&
+          request.resource.data.variable_name == resource.data.variable_name &&
+          request.resource.data.created_at == resource.data.created_at;
+        allow delete: if false;
+      }
+
+      match /surveys/{surveyId} {
+        allow read: if studyMember(studyId);
+        allow create, update: if canEditStudy(studyId) &&
+          request.resource.data.survey_type == 'end_of_day' &&
+          request.resource.data.draft_question_ids is list &&
+          request.resource.data.draft_status in ['draft', 'in_review', 'published'] &&
+          request.resource.data.draft_revision is int &&
+          request.resource.data.updated_by == request.auth.uid &&
+          request.resource.data.updated_at == request.time;
+        allow delete: if false;
+
+        match /versions/{versionId} {
+          allow read: if studyMember(studyId);
+          allow create: if canPublishStudy(studyId) &&
+            request.resource.data.version_id == versionId &&
+            request.resource.data.survey_type == 'end_of_day' &&
+            request.resource.data.question_snapshots is list &&
+            request.resource.data.question_snapshots.size() > 0 &&
+            request.resource.data.published_by == request.auth.uid &&
+            request.resource.data.published_at == request.time;
+          allow update, delete: if false;
+        }
+      }
+
+      match /audit_log/{auditId} {
+        allow read: if studyMember(studyId);
+        allow create: if canEditStudy(studyId) &&
+          request.resource.data.keys().hasOnly([
+            'action', 'entity_type', 'entity_id', 'created_by', 'created_at'
+          ]) &&
+          request.resource.data.action is string &&
+          request.resource.data.entity_type is string &&
+          request.resource.data.entity_id is string &&
+          request.resource.data.created_by == request.auth.uid &&
+          request.resource.data.created_at == request.time;
+        allow update, delete: if false;
+      }
+
+      match /participants/{participantUid} {
+        allow read: if studyMember(studyId) ||
+          (signedIn() && request.auth.uid == participantUid);
+        allow create: if canEditStudy(studyId) &&
+          request.resource.data.keys().hasOnly([
+            'participant_code',
+            'display_name',
+            'active',
+            'added_by',
+            'created_at',
+            'updated_at'
+          ]) &&
+          request.resource.data.participant_code is string &&
+          request.resource.data.participant_code.size() > 0 &&
+          request.resource.data.participant_code.size() <= 80 &&
+          request.resource.data.display_name is string &&
+          request.resource.data.display_name.size() <= 120 &&
+          request.resource.data.active is bool &&
+          request.resource.data.added_by == request.auth.uid &&
+          request.resource.data.created_at == request.time &&
+          request.resource.data.updated_at == request.time;
+        allow update: if canEditStudy(studyId) &&
+          request.resource.data.participant_code is string &&
+          request.resource.data.display_name is string &&
+          request.resource.data.active is bool &&
+          request.resource.data.added_by == resource.data.added_by &&
+          request.resource.data.created_at == resource.data.created_at &&
+          request.resource.data.updated_at == request.time;
+        allow delete: if false;
+      }
+    }
+
+    match /participant_inboxes/{participantUid}/surveys/{assignmentId} {
+      allow read: if signedIn() &&
+        (request.auth.uid == participantUid ||
+         studyMember(resource.data.study_id));
+
+      allow create: if researcher() &&
+        validDirectedSurveyAssignment(request.resource.data, participantUid);
+
+      allow update: if signedIn() &&
+        request.auth.uid == participantUid &&
+        resource.data.status == 'pending' &&
+        request.resource.data.status == 'completed' &&
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['status', 'response']) &&
+        validDirectedSurveyResponse(request.resource.data.response);
+
+      allow delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
